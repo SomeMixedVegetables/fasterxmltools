@@ -1,35 +1,23 @@
 #include <algorithm>
+#include <atomic>
+#include <cstring>
+#include <future>
+#include <thread>
 #include "XmlFormater.h"
 
 namespace QuickXml {
-	static inline void ltrim(std::string& s) {
-		s.erase(s.begin(), std::find_if(s.begin(), s.end(), [](unsigned char ch) {
-			return (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n');
-		}));
-	}
-	static inline void rtrim(std::string& s) {
-		s.erase(std::find_if(s.rbegin(), s.rend(), [](unsigned char ch) {
-			return (ch != ' ' && ch != '\t' && ch != '\r' && ch != '\n');
-		}).base(), s.end());
-	}
-	static inline void trim(std::string& s) {
-		ltrim(s);
-		rtrim(s);
-	}
-
-	static inline void ltrim_s(std::string& s) {
-		s.erase(s.begin(), std::find_if(s.begin(), s.end(), [](unsigned char ch) {
-			return (ch != ' ' && ch != '\t');
-		}));
-	}
-	static inline void rtrim_s(std::string& s) {
-		s.erase(std::find_if(s.rbegin(), s.rend(), [](unsigned char ch) {
-			return (ch != ' ' && ch != '\t');
-		}).base(), s.end());
-	}
-	static inline void trim_s(std::string& s) {
-		ltrim_s(s);
-		rtrim_s(s);
+	/*
+	* Remove leading and trailing whitespaces, without copying the text
+	* @param chars The text; moved to the first kept char
+	* @param size The text length; updated to the number of kept chars
+	* @param trimLineBreaks Indicates if line breaks are trimmed too
+	*/
+	static inline void trimView(const char*& chars, size_t& size, bool trimLineBreaks) {
+		auto isTrimmed = [trimLineBreaks](char ch) {
+			return ch == ' ' || ch == '\t' || (trimLineBreaks && (ch == '\r' || ch == '\n'));
+		};
+		while (size > 0 && isTrimmed(chars[0])) { ++chars; --size; }
+		while (size > 0 && isTrimmed(chars[size - 1])) --size;
 	}
 
 	static inline std::string to_lowercase(std::string text) {
@@ -58,8 +46,6 @@ namespace QuickXml {
 	}
 
 	XmlFormater::XmlFormater(const char* data, size_t length) {
-		this->parser = new XmlParser(data, length);
-
 		this->init(data, length, this->getDefaultParams());
 	}
 
@@ -84,15 +70,17 @@ namespace QuickXml {
 		}
 
 		this->parser = new XmlParser(data, length);
+		this->srcText = data;
+		this->srcLength = length;
 		this->params = params;
+		this->indentation.clear();
 		this->reset();
 	}
 
 	void XmlFormater::reset() {
 		this->indentLevel = 0;
 		this->levelCounter = 0;
-		this->out.clear();
-		this->out.str(std::string());	// make the stringstream empty
+		this->out.reset();
 	}
 
 	std::string XmlFormater::debugTokens(std::string separator, bool detailed) {
@@ -115,12 +103,121 @@ namespace QuickXml {
 		return out.str().erase(0, separator.length());
 	}
 
-	std::stringstream* XmlFormater::linearize() {
+	/*
+	* Run task(0) .. task(count - 1) on several threads. Exceptions are forwarded to caller.
+	*/
+	template <typename Task>
+	static void runParallel(size_t numThreads, size_t count, Task task) {
+		std::atomic<size_t> next{ 0 };
+		auto worker = [&]() {
+			for (size_t i = next++; i < count; i = next++) task(i);
+		};
+
+		std::vector<std::future<void>> workers;	// their destructors wait for the end of threads
+		for (size_t i = 1; i < numThreads && i < count; ++i) {
+			workers.push_back(std::async(std::launch::async, worker));
+		}
+		worker();
+		for (std::future<void>& w : workers) w.get();
+	}
+
+	void XmlFormater::format(void (XmlFormater::* formatText)(size_t, XmlTokenType)) {
 		this->reset();
 		this->parser->reset();
 
+		size_t numThreads = std::thread::hardware_concurrency();
+
+		// xml:space is inherited from parent elements, so the text can't be split when it is considered
+		if (numThreads < 2 || this->srcLength < this->params.minParallelLength || this->params.applySpacePreserve) {
+			this->out.start(this->srcLength + this->srcLength / 4 + 16);
+			(this->*formatText)(0, XmlTokenType::Undefined);
+			this->out.finish();
+			return;
+		}
+
+		// 1. Choose places where the text could be split: after what looks like a closing tag
+		const size_t numParts = numThreads * 4;	// small parts, in order to balance the work
+		const char* end = this->srcText + this->srcLength;
+		std::vector<size_t> starts(1, 0);
+		for (size_t i = 1; i < numParts; ++i) {
+			const char* cursor = this->srcText + (std::max)(starts.back(), this->srcLength / numParts * i);
+			do {
+				cursor = (const char*)memchr(cursor, '<', end - cursor);
+			} while (cursor != NULL && ++cursor < end && *cursor != '/');
+			if (cursor == NULL || cursor >= end) break;
+			cursor = (const char*)memchr(cursor, '>', end - cursor);
+			if (cursor == NULL || cursor + 1 >= end) break;
+			starts.push_back(cursor + 1 - this->srcText);
+		}
+
+		// 2. Parse the parts, in order to know their indentation level and to detect wrong places
+		// (for instance in a comment): they are the ones not reached by the parsing of previous parts
+		struct Part {
+			size_t next = 0;			// the part which follows this one
+			ptrdiff_t levelChange = 0;
+			ptrdiff_t lowestLevel = 0;
+		};
+		std::vector<Part> scans(starts.size());
+		runParallel(numThreads, starts.size(), [&](size_t i) {
+			XmlParser scanner(this->srcText, this->srcLength);
+			scanner.readChars(starts[i]);
+			scans[i].next = scanner.scanUntilBoundary(starts, this->params.autoCloseTags, scans[i].levelChange, scans[i].lowestLevel);
+		});
+
+		std::vector<size_t> parts, levels;
+		size_t level = 0;
+		for (size_t i = 0; i < starts.size(); i = scans[i].next) {
+			parts.push_back(i);
+			levels.push_back(level);
+			// the level never goes below 0 (see updateIndentLevel)
+			level = (size_t)(std::max)((ptrdiff_t)level + scans[i].levelChange, scans[i].levelChange - scans[i].lowestLevel);
+		}
+
+		// 3. Format the parts
+		std::vector<std::string> outputs(parts.size());
+		runParallel(numThreads, parts.size(), [&](size_t i) {
+			size_t from = starts[parts[i]];
+			size_t to = (i + 1 < parts.size() ? starts[parts[i + 1]] : this->srcLength);
+			XmlFormater formater(this->srcText + from, to - from, this->params);
+			formater.out.start((to - from) + (to - from) / 4 + 16);
+			(formater.*formatText)(levels[i], i == 0 ? XmlTokenType::Undefined : XmlTokenType::TagClosingEnd);
+			formater.out.finish();
+			outputs[i] = formater.out.takeText();
+		});
+
+		// 4. Join them
+		std::vector<size_t> positions;
+		size_t length = 0;
+		for (const std::string& output : outputs) {
+			positions.push_back(length);
+			length += output.length();
+		}
+		char* text = this->out.allocateText(length);
+		runParallel(numThreads, outputs.size(), [&](size_t i) {
+			memcpy(text + positions[i], outputs[i].data(), outputs[i].length());
+			std::string().swap(outputs[i]);
+		});
+	}
+
+	XmlOutput* XmlFormater::linearize() {
+		this->format(&XmlFormater::linearizeText);
+		return &(this->out);
+	}
+
+	XmlOutput* XmlFormater::prettyPrint() {
+		// the indentOnly mode forces the indentAttributes
+		if (this->params.indentOnly) {
+			this->params.indentAttributes = true;
+		}
+
+		this->format(&XmlFormater::prettyPrintText);
+		return &(this->out);
+	}
+
+	void XmlFormater::linearizeText(size_t, XmlTokenType previousTokenType) {
+
 		XmlToken token = { XmlTokenType::Undefined }, nexttoken;
-		XmlTokenType lastAppliedTokenType = XmlTokenType::Undefined;
+		XmlTokenType lastAppliedTokenType = previousTokenType;
 		bool applyAutoclose = false;
 
 		while ((token = this->parser->parseNext()).type != XmlTokenType::EndOfFile) {
@@ -131,36 +228,37 @@ namespace QuickXml {
 				case XmlTokenType::Whitespace: {
 					if (this->params.applySpacePreserve && this->parser->isSpacePreserve()) {
 						lastAppliedTokenType = XmlTokenType::Whitespace;
-						this->out.write(token.chars, token.size);
+						this->out.writeSource(token.chars, token.size);
 					}
 					else if (token.context.inOpeningTag) {
 						lastAppliedTokenType = XmlTokenType::Whitespace;
-						this->out << " ";
+						this->out << ' ';
 					}
 					break;
 				}
 				case XmlTokenType::Text: {
 					if (this->params.applySpacePreserve && this->parser->isSpacePreserve()) {	// whitespace only text nodes must be conserved due to xml:space="preserve"
 						lastAppliedTokenType = XmlTokenType::Text;
-						this->out.write(token.chars, token.size);
+						this->out.writeSource(token.chars, token.size);
 					}
 					else {
-						std::string tmp(token.chars, token.size);
-						trim(tmp);
+						const char* trimmed = token.chars;
+						size_t trimmedSize = token.size;
+						trimView(trimmed, trimmedSize, true);
 						if (this->params.ensureConformity) {
 							nexttoken = this->parser->getNextToken();
-							if (tmp.length() > 0 ||
+							if (trimmedSize > 0 ||
 								((nexttoken.type != XmlTokenType::TagOpening &&
 									nexttoken.type != XmlTokenType::Comment &&
 									nexttoken.type != XmlTokenType::DeclarationBeg) &&
 									(nexttoken.type != XmlTokenType::TagClosing || lastAppliedTokenType == XmlTokenType::TagOpeningEnd))) {
 								lastAppliedTokenType = XmlTokenType::Text;
-								this->out.write(token.chars, token.size);
+								this->out.writeSource(token.chars, token.size);
 							}
 						}
 						else {
 							lastAppliedTokenType = XmlTokenType::Text;
-							this->out << tmp;
+							this->out.writeSource(trimmed, trimmedSize);
 						}
 					}
 					break;
@@ -180,7 +278,7 @@ namespace QuickXml {
 					}
 					else {
 						lastAppliedTokenType = XmlTokenType::TagOpeningEnd;
-						this->out << ">";
+						this->out.writeSource(token.chars, token.size);
 						applyAutoclose = false;
 					}
 					break;
@@ -188,21 +286,21 @@ namespace QuickXml {
 				case XmlTokenType::TagClosing: {	// </ns:sample
 					if (!applyAutoclose) {
 						lastAppliedTokenType = XmlTokenType::TagClosing;
-						this->out.write(token.chars, token.size);
+						this->out.writeSource(token.chars, token.size);
 					}
 					break;
 				}
 				case XmlTokenType::TagClosingEnd: {
 					if (!applyAutoclose) {
 						lastAppliedTokenType = XmlTokenType::TagClosingEnd;
-						this->out << ">";
+						this->out.writeSource(token.chars, token.size);
 					}
 					applyAutoclose = false;
 					break;
 				}
 				case XmlTokenType::TagSelfClosingEnd: {
 					lastAppliedTokenType = XmlTokenType::TagSelfClosingEnd;
-					this->out << "/>";
+					this->out.writeSource(token.chars, token.size);
 					applyAutoclose = false;
 					break;
 				}
@@ -218,26 +316,19 @@ namespace QuickXml {
 				case XmlTokenType::Undefined:
 				default: {
 					lastAppliedTokenType = token.type;
-					this->out.write(token.chars, token.size);
+					this->out.writeSource(token.chars, token.size);
 					break;
 				}
 			}
 		}
-
-		return &(this->out);
 	}
 
-	std::stringstream* XmlFormater::prettyPrint() {
-		this->reset();
-		this->parser->reset();
-
-		// the indentOnly mode forces the indentAttributes
-		if (this->params.indentOnly) {
-			this->params.indentAttributes = true;
-		}
+	void XmlFormater::prettyPrintText(size_t startLevel, XmlTokenType previousTokenType) {
+		this->levelCounter = startLevel;
+		this->updateIndentLevel(0);
 
 		XmlToken token = { XmlTokenType::Undefined }, nexttoken;
-		XmlTokenType lastAppliedTokenType = XmlTokenType::Undefined;
+		XmlTokenType lastAppliedTokenType = previousTokenType;
 		bool lastTextHasLineBreaks = false;
 		bool applyAutoclose = false;
 		size_t numAttr = 0;
@@ -257,7 +348,7 @@ namespace QuickXml {
 						this->writeIndentation();
 					}
 					lastAppliedTokenType = XmlTokenType::TagOpening;
-					this->out.write(token.chars, token.size);
+					this->out.writeSource(token.chars, token.size);
 					lastTextHasLineBreaks = false;
 					break;
 				}
@@ -271,7 +362,7 @@ namespace QuickXml {
 					}
 					else {
 						lastAppliedTokenType = XmlTokenType::TagOpeningEnd;
-						this->out << ">";
+						this->out.writeSource(token.chars, token.size);
 						this->updateIndentLevel(1);
 						applyAutoclose = false;
 					}
@@ -291,7 +382,7 @@ namespace QuickXml {
 							this->writeIndentation();
 						}
 						lastAppliedTokenType = XmlTokenType::TagClosing;
-						this->out.write(token.chars, token.size);
+						this->out.writeSource(token.chars, token.size);
 					}
 					lastTextHasLineBreaks = false;
 					break;
@@ -299,7 +390,7 @@ namespace QuickXml {
 				case XmlTokenType::TagClosingEnd: {
 					if (!applyAutoclose) {
 						lastAppliedTokenType = XmlTokenType::TagClosingEnd;
-						this->out << ">";
+						this->out.writeSource(token.chars, token.size);
 					}
 					applyAutoclose = false;
 					lastTextHasLineBreaks = false;
@@ -308,7 +399,7 @@ namespace QuickXml {
 				case XmlTokenType::TagSelfClosingEnd: {
 					numAttr = 0; 
 					lastAppliedTokenType = XmlTokenType::TagSelfClosingEnd;
-					this->out << "/>";
+					this->out.writeSource(token.chars, token.size);
 					applyAutoclose = false;
 					lastTextHasLineBreaks = false;
 					break;
@@ -320,42 +411,38 @@ namespace QuickXml {
 						}
 						if (!this->params.indentOnly || lastTextHasLineBreaks) {
 							this->writeIndentation();
-							this->writeElement(" ", currTagNameLength);
+							this->out.fill(currTagNameLength, ' ');
 						}
 					}
 					++numAttr;
-					this->out << " ";
+					this->out.writeSpaceBefore(token.chars);
 					lastAppliedTokenType = XmlTokenType::AttrName;
-					this->out.write(token.chars, token.size);
+					this->out.writeSource(token.chars, token.size);
 					lastTextHasLineBreaks = false;
 					break;
 				}
 				case XmlTokenType::Text: {
 					if (this->params.applySpacePreserve && this->parser->isSpacePreserve()) {
 						lastAppliedTokenType = XmlTokenType::Text;
-						this->out.write(token.chars, token.size);
+						this->out.writeSource(token.chars, token.size);
 					}
 					else {
 						// check if text could be ignored
-						XmlToken nexttoken = this->parser->getNextToken();
-						std::string tmp(token.chars, token.size);
-						if (this->params.indentOnly) {
-							trim_s(tmp);
-						}
-						else {
-							trim(tmp);
-						}
+						const XmlToken& nexttoken = this->parser->getNextToken();
+						const char* trimmed = token.chars;
+						size_t trimmedSize = token.size;
+						trimView(trimmed, trimmedSize, !this->params.indentOnly);
 
-						if (tmp.length() > 0 ||
+						if (trimmedSize > 0 ||
 							((!(nexttoken.type & (XmlTokenType::TagOpening | XmlTokenType::Comment | XmlTokenType::DeclarationBeg))) &&
 								(nexttoken.type != XmlTokenType::TagClosing || lastAppliedTokenType == XmlTokenType::TagOpeningEnd))) {
 							lastAppliedTokenType = XmlTokenType::Text;
 							if (this->params.indentOnly) {
-								this->out << tmp;
-								lastTextHasLineBreaks = (tmp.find_first_of("\r\n") != std::string::npos);
+								this->out.writeSource(trimmed, trimmedSize);
+								lastTextHasLineBreaks = (memchr(trimmed, '\n', trimmedSize) != NULL || memchr(trimmed, '\r', trimmedSize) != NULL);
 							}
 							else {
-								this->out.write(token.chars, token.size);
+								this->out.writeSource(token.chars, token.size);
 							}
 						}
 					}
@@ -364,11 +451,11 @@ namespace QuickXml {
 				case XmlTokenType::LineBreak: {
 					if (this->params.applySpacePreserve && this->parser->isSpacePreserve()) {
 						lastAppliedTokenType = XmlTokenType::LineBreak;
-						this->out.write(token.chars, token.size);
+						this->out.writeSource(token.chars, token.size);
 					}
 					else if (this->params.indentOnly) {
 						lastAppliedTokenType = XmlTokenType::LineBreak;
-						this->out.write(token.chars, token.size);
+						this->out.writeSource(token.chars, token.size);
 						lastTextHasLineBreaks = true;
 					}
 					break;
@@ -386,7 +473,7 @@ namespace QuickXml {
 						this->writeIndentation();
 					}
 					lastAppliedTokenType = token.type;
-					this->out.write(token.chars, token.size);
+					this->out.writeSource(token.chars, token.size);
 					if (token.type == XmlTokenType::DeclarationBeg) {
 						this->updateIndentLevel(1);
 					}
@@ -402,7 +489,7 @@ namespace QuickXml {
 						this->writeIndentation();
 					}
 					lastAppliedTokenType = XmlTokenType::DeclarationEnd;
-					this->out.write(token.chars, token.size);
+					this->out.writeSource(token.chars, token.size);
 					break;
 				}
 				case XmlTokenType::Comment: {
@@ -416,14 +503,14 @@ namespace QuickXml {
 						this->writeIndentation();
 					}
 					lastAppliedTokenType = XmlTokenType::Comment;
-					this->out.write(token.chars, token.size);
+					this->out.writeSource(token.chars, token.size);
 					lastTextHasLineBreaks = false;
 					break;
 				}
 				case XmlTokenType::Whitespace: {
 					if (this->params.applySpacePreserve && this->parser->isSpacePreserve()) {
 						lastAppliedTokenType = XmlTokenType::Whitespace;
-						this->out.write(token.chars, token.size);
+						this->out.writeSource(token.chars, token.size);
 					}
 					break;
 				}
@@ -435,17 +522,15 @@ namespace QuickXml {
 				case XmlTokenType::Undefined:
 				default: {
 					lastAppliedTokenType = token.type;
-					this->out.write(token.chars, token.size);
+					this->out.writeSource(token.chars, token.size);
 					lastTextHasLineBreaks = false;
 					break;
 				}
 			}
 		}
-
-		return &(this->out);
 	}
 
-	std::stringstream* XmlFormater::currentPath(size_t position, int xpathMode) {
+	XmlOutput* XmlFormater::currentPath(size_t position, int xpathMode) {
 		this->reset();
 		this->parser->reset();
 
@@ -611,6 +696,7 @@ namespace QuickXml {
 			}
 		}
 
+		this->out.finish();
 		return &(this->out);
 	}
 
@@ -619,15 +705,11 @@ namespace QuickXml {
 	}
 
 	void XmlFormater::writeIndentation() {
-		for (size_t i = 0; i < this->indentLevel; ++i) {
-			this->out << this->params.indentChars;
+		size_t size = this->indentLevel * this->params.indentChars.length();
+		while (this->indentation.length() < size) {
+			this->indentation += this->params.indentChars;
 		}
-	}
-
-	void XmlFormater::writeElement(std::string str, size_t num) {
-		for (size_t i = 0; i < num; ++i) {
-			this->out << str;
-		}
+		this->out.write(this->indentation.data(), size);
 	}
 
 	void XmlFormater::updateIndentLevel(int change) {

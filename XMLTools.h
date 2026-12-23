@@ -34,6 +34,8 @@ extern void displayXMLErrors(std::vector<ErrorEntryType> errors, HWND view = NUL
 extern void clearErrors(HWND view = NULL, bool force = false);
 extern void registerError(ErrorEntryDesc err);
 extern void printCurrentXPathInStatusbar();
+extern void invalidateStatusbarXPath();
+extern bool xpathStatusbarNeedsUpdate(const struct SCNotification* notifyCode);
 
 void savePluginParams();
 

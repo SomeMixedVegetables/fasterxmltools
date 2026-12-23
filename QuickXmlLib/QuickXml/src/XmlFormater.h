@@ -1,8 +1,11 @@
 #pragma once
 
+#include <cstring>
 #include <sstream>
 #include <vector>
 #include <map>
+#include <memory>
+#include <string>
 #include "XmlParser.h"
 
 #define XPATH_MODE_BASIC				(1 << 0)
@@ -20,6 +23,7 @@ namespace QuickXml {
 		bool indentAttributes = false;		// make the formater display attributes on separated lines
 		bool indentOnly = false;			// make the formater keep the existing linebreaks and only adjust indentation
 		bool applySpacePreserve = false;    // make the formater apply the xml:space="preserve" when defined
+		size_t minParallelLength = 4 * 1024 * 1024;	// documents from this length are formated by several threads
 
 		std::vector<std::string> identityAttribues;	// a vector of attributes considered as identity (see setIdentityAttributes)
 		bool dumpIdAttributesName = true;	// make the currentPath dump the identity attributes name (when XPATH_MODE_KEEPIDATTRIBUTE active)
@@ -37,12 +41,145 @@ namespace QuickXml {
 		std::vector<XmlFormaterKeyValType> attributes;	// ident attributes 
 	};
 
+	/*
+	* The formater output. Formating a big document emits hundreds of millions of tiny strings,
+	* so they must be as cheap as possible:
+	* - consecutive pieces of the source text are gathered, then copied all at once
+	* - the buffer is a string which is larger than its content, and finish() adjusts its size
+	*/
+	class XmlOutput {
+		std::string buffer;
+		char* cursor = NULL;			// where to write in buffer
+		char* limit = NULL;				// the end of buffer
+		const char* runStart = NULL;	// piece of source text which is not copied yet
+		const char* runEnd = NULL;
+
+		// the finished text, when it was not written by this object (see allocateText)
+		std::unique_ptr<char[]> text;
+		size_t textLength = 0;
+
+		void grow(size_t size) {
+			size_t used = (this->cursor == NULL ? 0 : this->cursor - this->buffer.data());
+			this->buffer.resize(used + size + used / 2 + 256);
+			this->cursor = &this->buffer[0] + used;
+			this->limit = &this->buffer[0] + this->buffer.size();
+		}
+
+		// copy without calling memcpy for short texts, which are the most common
+		void copy(const char* chars, size_t size) {
+			if ((size_t)(this->limit - this->cursor) < size) this->grow(size);
+			char* target = this->cursor;
+			this->cursor += size;
+			if (size > 32) {
+				memcpy(target, chars, size);
+			}
+			else if (size >= 16) {
+				memcpy(target, chars, 16);
+				memcpy(target + size - 16, chars + size - 16, 16);
+			}
+			else if (size >= 8) {
+				memcpy(target, chars, 8);
+				memcpy(target + size - 8, chars + size - 8, 8);
+			}
+			else {
+				while (size-- > 0) *target++ = *chars++;
+			}
+		}
+
+		void flushRun() {
+			if (this->runEnd != this->runStart) this->copy(this->runStart, this->runEnd - this->runStart);
+			this->runStart = this->runEnd = NULL;
+		}
+	public:
+		XmlOutput() = default;
+		XmlOutput(const XmlOutput&) = delete;
+		XmlOutput& operator=(const XmlOutput&) = delete;
+
+		// write a piece of the source text; it must remain valid until finish()
+		void writeSource(const char* chars, size_t size) {
+			if (chars != this->runEnd) {
+				this->flushRun();
+				this->runStart = chars;
+			}
+			this->runEnd = chars + size;
+		}
+
+		// write a space, which might be the one preceding the given piece of source text
+		void writeSpaceBefore(const char* chars) {
+			if (this->runEnd != NULL && this->runEnd + 1 == chars && *this->runEnd == ' ') ++this->runEnd;
+			else *this << ' ';
+		}
+
+		void write(const char* chars, size_t size) {
+			this->flushRun();
+			this->copy(chars, size);
+		}
+
+		void fill(size_t num, char c) {
+			this->flushRun();
+			if ((size_t)(this->limit - this->cursor) < num) this->grow(num);
+			memset(this->cursor, c, num);
+			this->cursor += num;
+		}
+
+		// prepare the buffer for a text of about given size
+		void start(size_t size) {
+			this->reset();
+			this->buffer.resize(size);
+			this->cursor = &this->buffer[0];
+			this->limit = this->cursor + size;
+		}
+
+		// release the memory
+		void reset() {
+			std::string().swap(this->buffer);
+			this->text.reset();
+			this->textLength = 0;
+			this->cursor = this->limit = NULL;
+			this->runStart = this->runEnd = NULL;
+		}
+
+		// end of writing
+		void finish() {
+			this->flushRun();
+			this->buffer.resize(this->cursor == NULL ? 0 : this->cursor - this->buffer.data());
+			this->cursor = this->limit = NULL;
+		}
+
+		// take the finished text, when it has been written by this object
+		std::string takeText() { return std::move(this->buffer); }
+
+		// define the finished text without using write functions: the caller fills the returned buffer
+		char* allocateText(size_t length) {
+			this->reset();
+			this->text.reset(new char[length + 1]);	// not initialized, on purpose
+			this->text[length] = '\0';
+			this->textLength = length;
+			return this->text.get();
+		}
+
+		// access to finished text (null terminated), without copy; it remains valid until next formating
+		const char* data() const { return this->text ? this->text.get() : this->buffer.c_str(); }
+		size_t length() const { return this->text ? this->textLength : this->buffer.length(); }
+
+		// get a copy of the finished text; prefer data() for big documents
+		std::string str() const { return std::string(this->data(), this->length()); }
+
+		XmlOutput& operator<<(char c) { this->write(&c, 1); return *this; }
+		XmlOutput& operator<<(const char* text) { this->write(text, strlen(text)); return *this; }
+		XmlOutput& operator<<(const std::string& text) { this->write(text.data(), text.size()); return *this; }
+		XmlOutput& operator<<(size_t number) { return *this << std::to_string(number); }
+	};
+
 	class XmlFormater {
 		XmlParser* parser = NULL;
 
 		XmlFormaterParamsType params;
 
-		std::stringstream out;
+		XmlOutput out;
+		std::string indentation;            // cached indentation, grows with the deepest level
+		const char* srcText = NULL;         // the source data
+		size_t srcLength = 0;               // the source data length
 		size_t indentLevel;                 // the real applied indent level
 		size_t levelCounter;                // the level counter
 
@@ -59,18 +196,24 @@ namespace QuickXml {
 		void writeIndentation();
 
 		/*
-		* Adds a custom string into output stream. The string can be added several times by
-		* specifying the num parameter
-		* @param str The string to add
-		* @param num The number of times the str should be added
-		*/
-		void writeElement(std::string str, size_t num = 1);
-
-		/*
 		* Change the current indentLevel. The function maintains the level in limits [0 .. params.maxIndentLevel]
 		* @param change The direction of change. Value +1 increase the indent level; value -1 decrease the indent level.
 		*/
 		void updateIndentLevel(int change);
+
+		/*
+		* Format the text sequentially, into output buffer.
+		* @param startLevel The indentation level at the beginning of the text
+		* @param previousTokenType The type of the token preceding the text (Undefined for a whole document)
+		*/
+		void linearizeText(size_t startLevel, XmlTokenType previousTokenType);
+		void prettyPrintText(size_t startLevel, XmlTokenType previousTokenType);
+
+		/*
+		* Format the document. Big documents are split, and parts are formated by several threads.
+		* @param formatText The function to apply (linearizeText or prettyPrintText)
+		*/
+		void format(void (XmlFormater::* formatText)(size_t, XmlTokenType));
 	public:
 		/*
 		* Constructor
@@ -123,15 +266,15 @@ namespace QuickXml {
 
 		/*
 		* Performs linearize formating
-		* @return A reference string stream containing the formated string
+		* @return A reference to the buffer containing the formated string
 		*/
-		std::stringstream* linearize();
+		XmlOutput* linearize();
 
 		/*
 		* Performs pretty print formating
-		* @return A reference string stream containing the formated string
+		* @return A reference to the buffer containing the formated string
 		*/
-		std::stringstream* prettyPrint();
+		XmlOutput* prettyPrint();
 
 		/*
 		* Construct the path of given position
@@ -139,7 +282,7 @@ namespace QuickXml {
 		* @param xpathMode The xpath extraction mode
 		* @return The constructed path
 		*/
-		std::stringstream* currentPath(size_t position, int xpathMode = XPATH_MODE_WITHNAMESPACE);
+		XmlOutput* currentPath(size_t position, int xpathMode = XPATH_MODE_WITHNAMESPACE);
 
 		/*
 		* Construct a default formater parameters object

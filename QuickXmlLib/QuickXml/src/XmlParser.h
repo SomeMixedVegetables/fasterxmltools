@@ -3,6 +3,8 @@
 #include <sstream>
 #include <stack>
 #include <list>
+#include <string>
+#include <vector>
 
 namespace QuickXml {
     struct XmlContext {
@@ -52,7 +54,12 @@ namespace QuickXml {
         0
     };
 
+    struct CharSet;             // a set of delimiters (see XmlParser.cpp)
+
     class XmlParser {
+        // several parsers are used at the same time by different threads: keep them on separate cache lines
+        char paddingBefore[64];
+
         // constant elements (they no vary after having been set)
         const char* srcText;        // pointer to original source text
         size_t srcLength;           // the original source text length
@@ -64,9 +71,13 @@ namespace QuickXml {
         XmlToken attrnametoken;     // a copy of current attribute name token
         bool expectAttrValue;       // the paread read an = in tag, then it expects an attribute value
 
-        XmlToken prevtoken;         // the previous token
-        XmlToken currtoken;         // the current parsed token
-        XmlToken nexttoken;         // the following token
+        // the tokens stay in place, only the pointers are rotated
+        XmlToken tokens[3];
+        XmlToken* prevtoken;        // the previous token
+        XmlToken* currtoken;        // the current parsed token
+        XmlToken* nexttoken;        // the following token
+
+        void shiftTokens();
 
         XmlToken fetchToken();
 
@@ -74,7 +85,9 @@ namespace QuickXml {
         std::list<XmlToken> buffer;
 
         // a stack maintaining xml:space
-        std::stack<bool> preserveSpace;
+        std::stack<char, std::vector<char>> preserveSpace;
+
+        char paddingAfter[64];
     public:
         /*
         * Constructor
@@ -96,9 +109,22 @@ namespace QuickXml {
         /*
         * Getters
         */
-        XmlToken getPrevToken() { return this->prevtoken; }
-        XmlToken getCurrToken() { return this->currtoken; }
-        XmlToken getNextToken() { return this->nexttoken; }
+        const XmlToken& getPrevToken() const { return *this->prevtoken; }
+        const XmlToken& getCurrToken() const { return *this->currtoken; }
+        const XmlToken& getNextToken() const { return *this->nexttoken; }
+
+        /*
+        * Scan the text from current position and stop just after the first closing tag which ends
+        * exactly on one of given positions. At such a place, the parser is in the same state as
+        * a new one, so the following text can be parsed separately.
+        * This function bypasses the tokens queue: do not mix it with parseNext().
+        * @param boundaries Sorted list of positions
+        * @param autoCloseTags Same as the formater parameter; it affects the level computing
+        * @param levelChange The indentation level change over the scanned text
+        * @param lowestLevel The lowest level reached (<= 0), relatively to the starting level
+        * @return The index of reached boundary, or boundaries.size() when the end of text is reached
+        */
+        size_t scanUntilBoundary(const std::vector<size_t>& boundaries, bool autoCloseTags, ptrdiff_t& levelChange, ptrdiff_t& lowestLevel);
 
         /*
         * Indicates if the current node is in xml:space="preserve" context
@@ -119,7 +145,7 @@ namespace QuickXml {
         * Fetch next token
         * @return The next recognized token
         */
-        XmlToken parseNext();
+        const XmlToken& parseNext();
 
         /*
         * Parse input until first token of given type
@@ -149,31 +175,32 @@ namespace QuickXml {
         * @param delimiter The string to search
         * @param offset The number of chars to skip before checking delimiter
         * @param goAfter Indicates to place cursor after the delimiter
-        * @param skipDelimiter A delimiter which introduce a segment to ignore. Let's consider following example:
-        *          <!DOCTYPE greeting [
-                     <!ELEMENT greeting (#PCDATA)>
-                   ]>
-                 Reading until delimiter ">" with skipDelimiter "<" will skip the internal <!ELEMENT..>
         * @return Number of readen chars
         */
-        size_t readUntil(const char* delimiter, size_t offset = 0, bool goAfter = false, std::string skipDelimiter = "");
+        size_t readUntil(const char* delimiter, size_t offset = 0, bool goAfter = false);
+
+        /*
+        * Reads stream (and update cursor position) until given character
+        * @param character The character to find
+        * @param offset The number of chars to skip before checking character
+        * @param goAfter Indicates to place cursor after the character
+        * @return Number of readen chars
+        */
+        size_t readUntilChar(char character, size_t offset = 0, bool goAfter = false);
 
         /*
         * Reads stream (and update cursor position) until it finds one of given characters
         * @param characters Set of characters to find
-        * @param offset The number of chars to skip before checking characters
-        * @param goAfter Indicates to place cursor after the delimiter
         * @return Number of readen chars
         */
-        size_t readUntilFirstOf(const char* characters, size_t offset = 0, bool goAfter = false);
+        size_t readUntilFirstOf(const CharSet& characters);
 
         /*
         * Reads stream (and update cursor position) until it finds any characters which differs from given characters
         * @param characters Set of characters to skip
-        * @param offset The number of chars to skip before checking characters
         * @return Number of readen chars
         */
-        size_t readUntilFirstNotOf(const char* characters, size_t offset = 0);
+        size_t readUntilFirstNotOf(const CharSet& characters);
 
         /*
         * Reads stream until end of incoming declaration

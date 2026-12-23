@@ -1,6 +1,40 @@
+#include <algorithm>
+#include <cstring>
 #include "XmlParser.h"
 
 namespace QuickXml {
+	// Sets of delimiters are small and known, so they are described with a lookup table
+	// built once. This is much cheaper than strpbrk/strspn, which rebuild their own
+	// table on every single call.
+	struct CharSet {
+		bool contains[256] = { false };
+		explicit CharSet(const char* characters) {
+			for (; *characters; ++characters) {
+				contains[(unsigned char)*characters] = true;
+			}
+		}
+	};
+
+	static const CharSet blankChars(" \t");
+	static const CharSet lineBreakChars("\r\n");
+	static const CharSet tagNameEndChars(" />\t\r\n");
+	static const CharSet closingTagEndChars("> \r\n");
+	static const CharSet attrNameEndChars("= /\t\r\n");
+	static const CharSet wordEndChars(" \t\r\n=\"'<>");
+	static const CharSet declarationChars("[>\"'");
+
+	// Find a delimiter in [cursor .. end[; returns NULL when there is none
+	static const char* findDelimiter(const char* cursor, const char* end, const char* delimiter) {
+		size_t length = strlen(delimiter);
+		while ((size_t)(end - cursor) >= length) {
+			cursor = (const char*)memchr(cursor, delimiter[0], (end - cursor) - length + 1);
+			if (cursor == NULL) return NULL;
+			if (!memcmp(cursor, delimiter, length)) return cursor;
+			++cursor;
+		}
+		return NULL;
+	}
+
 	XmlParser::XmlParser(const char* data, size_t length) {
 		this->srcText = data;
 		this->srcLength = length;
@@ -9,33 +43,36 @@ namespace QuickXml {
 	}
 
 	XmlParser::~XmlParser() {
-		this->prevtoken.chars = NULL;
-		this->currtoken.chars = NULL;
-		this->nexttoken.chars = NULL;
 		this->srcText = NULL;
 	}
 
 	void XmlParser::reset() {
 		this->hasAttrName = false;
+		this->expectAttrValue = false;
 		this->currpos = 0;
+		this->buffer.clear();
+		while (!this->preserveSpace.empty()) this->preserveSpace.pop();
 
 		this->currcontext = { false, false, 0 };
 
-		this->prevtoken = { XmlTokenType::Undefined, NULL, 0, 0, this->currcontext };
-		this->currtoken = { XmlTokenType::Undefined, NULL, 0, 0, this->currcontext };
-		this->nexttoken = { XmlTokenType::Undefined, NULL, 0, 0, this->currcontext };
+		this->tokens[0] = { XmlTokenType::Undefined, 0, NULL, 0, this->currcontext };
+		this->prevtoken = &this->tokens[0];
+		this->tokens[1] = { XmlTokenType::Undefined, 0, NULL, 0, this->currcontext };
+		this->currtoken = &this->tokens[1];
+		this->tokens[2] = { XmlTokenType::Undefined, 0, NULL, 0, this->currcontext };
+		this->nexttoken = &this->tokens[2];
 	}
 
 	bool XmlParser::isSpacePreserve() {
-		if (this->currtoken.context.inOpeningTag || this->currtoken.context.inClosingTag) return false;
+		if (this->currtoken->context.inOpeningTag || this->currtoken->context.inClosingTag) return false;
 		if (this->preserveSpace.empty()) return false;
 		return this->preserveSpace.top();
 	}
 
 	XmlToken XmlParser::getNextStructureToken() {
 		// @fixme Should we consider whitespace and linebreaks has structure token in opening tag ?
-		if (!(this->nexttoken.type & (XmlTokenType::Whitespace | XmlTokenType::LineBreak | XmlTokenType::Text))) {
-			return this->nexttoken;
+		if (!(this->nexttoken->type & (XmlTokenType::Whitespace | XmlTokenType::LineBreak | XmlTokenType::Text))) {
+			return *this->nexttoken;
 		}
 		else {
 			// let's search in the buffered list
@@ -60,31 +97,106 @@ namespace QuickXml {
 		}
 	}
 
-	XmlToken XmlParser::parseNext() {
+	void XmlParser::shiftTokens() {
+		XmlToken* recycled = this->prevtoken;
+		this->prevtoken = this->currtoken;
+		this->currtoken = this->nexttoken;
+		this->nexttoken = recycled;
+	}
+
+	const XmlToken& XmlParser::parseNext() {
 		if (this->buffer.empty()) {
 			do {
-				this->prevtoken = this->currtoken;
-				this->currtoken = this->nexttoken;
-				this->nexttoken = this->fetchToken();
-			} while (this->currtoken.type == XmlTokenType::Undefined && this->currtoken.type != XmlTokenType::EndOfFile);
+				this->shiftTokens();
+				*this->nexttoken = this->fetchToken();
+			} while (this->currtoken->type == XmlTokenType::Undefined);
 		}
 		else {
-			this->prevtoken = this->currtoken;
-			this->currtoken = this->nexttoken;
-			this->nexttoken = this->buffer.front();
+			this->shiftTokens();
+			*this->nexttoken = this->buffer.front();
 			this->buffer.pop_front();
 		}
 
-		return this->currtoken;
+		return *this->currtoken;
+	}
+
+	size_t XmlParser::scanUntilBoundary(const std::vector<size_t>& boundaries, bool autoCloseTags, ptrdiff_t& levelChange, ptrdiff_t& lowestLevel) {
+		size_t boundary = std::upper_bound(boundaries.begin(), boundaries.end(), this->currpos) - boundaries.begin();
+		bool afterOpeningEnd = false;	// previous token was TagOpeningEnd
+		bool applyAutoclose = false;	// same meaning as in XmlFormater::prettyPrint
+		bool ignoredClosing = false;	// the formater ignores the closing tag, although it does not follow the auto closed one
+		bool pendingAttributes = false;	// an unterminated tag has attributes; the formater still counts them
+		ptrdiff_t level = 0, lowest = 0;
+
+		for (;;) {
+			XmlToken token = this->fetchToken();
+
+			if (token.type == XmlTokenType::TagClosing) {
+				ignoredClosing = (applyAutoclose && !afterOpeningEnd);
+			}
+
+			if (afterOpeningEnd) {
+				afterOpeningEnd = false;
+				applyAutoclose = (autoCloseTags && token.type == XmlTokenType::TagClosing);
+				if (!applyAutoclose) ++level;
+			}
+
+			switch (token.type) {
+				case XmlTokenType::TagOpeningEnd: {
+					afterOpeningEnd = true;
+					pendingAttributes = false;
+					break;
+				}
+				case XmlTokenType::TagSelfClosingEnd: {
+					applyAutoclose = false;
+					pendingAttributes = false;
+					break;
+				}
+				case XmlTokenType::AttrName: {
+					pendingAttributes = true;
+					break;
+				}
+				case XmlTokenType::TagClosing: {
+					if (!applyAutoclose && --level < lowest) lowest = level;
+					break;
+				}
+				case XmlTokenType::DeclarationBeg: {
+					++level;
+					break;
+				}
+				case XmlTokenType::DeclarationEnd: {
+					if (--level < lowest) lowest = level;
+					break;
+				}
+				case XmlTokenType::TagClosingEnd: {
+					applyAutoclose = false;
+					while (boundary < boundaries.size() && boundaries[boundary] < this->currpos) ++boundary;
+					if (boundary < boundaries.size() && boundaries[boundary] == this->currpos && !this->expectAttrValue && !pendingAttributes && !ignoredClosing) {
+						levelChange = level;
+						lowestLevel = lowest;
+						return boundary;
+					}
+					break;
+				}
+				case XmlTokenType::EndOfFile: {
+					levelChange = level;
+					lowestLevel = lowest;
+					return boundaries.size();
+				}
+				default: {
+					break;
+				}
+			}
+		}
 	}
 
 	XmlToken XmlParser::parseUntil(XmlTokensType type) {
 		type |= XmlTokenType::EndOfFile;	// let's avoid infinite loop
 		do {
 			this->parseNext();
-		} while (!(this->currtoken.type & type));
+		} while (!(this->currtoken->type & type));
 
-		return this->currtoken;
+		return *this->currtoken;
 	}
 
 	XmlToken XmlParser::fetchToken() {
@@ -197,7 +309,7 @@ namespace QuickXml {
 					return { XmlTokenType::TagClosing,
 							 this->currpos,
 							 startpos,
-							 this->readUntilFirstOf("> \r\n"),
+							 this->readUntilFirstOf(closingTagEndChars),
 							 this->currcontext };
 				}
 				else {
@@ -213,7 +325,7 @@ namespace QuickXml {
 					return { XmlTokenType::TagOpening,
 							 this->currpos,
 							 startpos,
-							 this->readUntilFirstOf(" />\t\r\n"),
+							 this->readUntilFirstOf(tagNameEndChars),
 							 this->currcontext };
 				}
 				break;
@@ -243,14 +355,14 @@ namespace QuickXml {
 					return { XmlTokenType::Whitespace,
 							 this->currpos,
 							 startpos,
-							 this->readUntilFirstNotOf(" \t"),
+							 this->readUntilFirstNotOf(blankChars),
 							 this->currcontext };
 				}
 				else if (currentchar == '\r' || currentchar == '\n') {
 					return { XmlTokenType::LineBreak,
 							 this->currpos,
 							 startpos,
-							 this->readUntilFirstNotOf("\r\n"),
+							 this->readUntilFirstNotOf(lineBreakChars),
 							 this->currcontext };
 				}
 				else {
@@ -276,14 +388,14 @@ namespace QuickXml {
 					return { XmlTokenType::Whitespace,
 							 this->currpos,
 							 startpos,
-							 this->readUntilFirstNotOf(" \t"),
+							 this->readUntilFirstNotOf(blankChars),
 							 this->currcontext };
 				}
 				else if (currentchar == '\r' || currentchar == '\n') {
 					return { XmlTokenType::LineBreak,
 							 this->currpos,
 							 startpos,
-							 this->readUntilFirstNotOf("\r\n"),
+							 this->readUntilFirstNotOf(lineBreakChars),
 							 this->currcontext };
 				}
 				else {
@@ -309,14 +421,14 @@ namespace QuickXml {
 					return { XmlTokenType::Whitespace,
 							 this->currpos,
 							 startpos,
-							 this->readUntilFirstNotOf(" \t"),
+							 this->readUntilFirstNotOf(blankChars),
 							 this->currcontext };
 				}
 				else if (currentchar == '\r' || currentchar == '\n') {
 					return { XmlTokenType::LineBreak,
 							 this->currpos,
 							 startpos,
-							 this->readUntilFirstNotOf("\r\n"),
+							 this->readUntilFirstNotOf(lineBreakChars),
 							 this->currcontext };
 				}
 				else if (currentchar == '/') {
@@ -353,11 +465,10 @@ namespace QuickXml {
 						XmlToken tmp;
 						if (currentchar == '"' || currentchar == '\'') {
 							// normal case, let's skip the quoted/apostrophed attribute value
-							char valDelimiter[2] = { currentchar, '\0' };
 							tmp = { XmlTokenType::AttrValue,
 								    this->currpos,
 								    startpos,
-								    this->readUntilFirstOf(valDelimiter, 1, true),
+								    this->readUntilChar(currentchar, 1, true),
 							        this->currcontext }; // skip actual delimiter + parse content
 						}
 						else {
@@ -388,7 +499,7 @@ namespace QuickXml {
 						XmlToken tmp = { XmlTokenType::AttrName,
 							             this->currpos,
 							             startpos,
-							             this->readUntilFirstOf("= /\t\r\n"),
+							             this->readUntilFirstOf(attrNameEndChars),
 							             this->currcontext };
 						this->attrnametoken = tmp;
 						return tmp;
@@ -399,7 +510,7 @@ namespace QuickXml {
 					XmlToken tmp = { XmlTokenType::AttrName,
 						             this->currpos,
 						             startpos,
-						             this->readUntilFirstOf("= /\t\r\n"),
+						             this->readUntilFirstOf(attrNameEndChars),
 							         this->currcontext };
 					this->attrnametoken = tmp;
 					return tmp;
@@ -410,7 +521,7 @@ namespace QuickXml {
 				return { XmlTokenType::Text,
 						 this->currpos,
 						 startpos,
-						 this->readUntilFirstOf("<"),
+						 this->readUntilChar('<'),
 						 this->currcontext };
 			}
 		}
@@ -454,71 +565,53 @@ namespace QuickXml {
 			return num;
 		}
 		else {
-			return this->readUntilFirstOf(" \t\r\n=\"'<>");
+			return this->readUntilFirstOf(wordEndChars);
 		}
 	}
 
-	size_t XmlParser::readUntilFirstOf(const char* characters, size_t offset, bool goAfter) {
-		size_t res = 0;
+	size_t XmlParser::readUntilChar(char character, size_t offset, bool goAfter) {
 		if (offset > 0) offset = this->readChars(offset);
 		const char* cursor = this->srcText + this->currpos;
-		const char* tmp = strpbrk(cursor, characters);
-		if (!tmp) tmp = this->srcText + this->srcLength;
-		res = tmp - cursor;
-		if (goAfter) {
-			++res;
-			if (this->currpos + res > this->srcLength) {
-				res = this->srcLength - this->currpos;
-			}
+		size_t remaining = this->srcLength - this->currpos;
+		const char* found = (const char*)memchr(cursor, character, remaining);
+		size_t res = remaining;
+		if (found != NULL) {
+			res = found - cursor;
+			if (goAfter) ++res;
 		}
 		this->currpos += res;
 		return res + offset;
 	}
 
-
-	size_t XmlParser::readUntilFirstNotOf(const char* characters, size_t offset) {
-		if (offset > 0) offset = this->readChars(offset);
-		size_t res = strspn(this->srcText + this->currpos, characters);
-		this->currpos += res;
-		return res + offset;
+	size_t XmlParser::readUntilFirstOf(const CharSet& characters) {
+		const char* start = this->srcText + this->currpos;
+		const char* end = this->srcText + this->srcLength;
+		const char* cursor = start;
+		while (cursor < end && !characters.contains[(unsigned char)*cursor]) ++cursor;
+		this->currpos += cursor - start;
+		return cursor - start;
 	}
 
-	size_t XmlParser::readUntil(const char* delimiter, size_t offset, bool goAfter, std::string skipDelimiter) {
-		size_t res = 0;
+	size_t XmlParser::readUntilFirstNotOf(const CharSet& characters) {
+		const char* start = this->srcText + this->currpos;
+		const char* end = this->srcText + this->srcLength;
+		const char* cursor = start;
+		while (cursor < end && characters.contains[(unsigned char)*cursor]) ++cursor;
+		this->currpos += cursor - start;
+		return cursor - start;
+	}
+
+	size_t XmlParser::readUntil(const char* delimiter, size_t offset, bool goAfter) {
 		if (offset > 0) offset = this->readChars(offset);
 		const char* cursor = this->srcText + this->currpos;
-		if (skipDelimiter.length() > 0) {
-			size_t lvl = 0;
-			const char* beg;
-			const char* end;
-			do {
-				end = strstr(cursor, delimiter);
-				beg = strstr(cursor, skipDelimiter.c_str());
-				if (beg != NULL && beg < end) {
-					++lvl;
-					cursor = beg + 1;
-				}
-				else if (end != NULL && lvl > 0) {
-					--lvl;
-					cursor = end + 1;
-				}
-			} while (lvl > 0);
-			if (!end) end = this->srcText + this->srcLength;
-			res = end - (this->srcText + this->currpos);
-			if (goAfter) {
-				res += strlen(delimiter);
-			}
-			this->currpos += res;
+		const char* end = this->srcText + this->srcLength;
+		const char* found = findDelimiter(cursor, end, delimiter);
+		size_t res = end - cursor;	// unterminated segment: read all that remains, but not more
+		if (found != NULL) {
+			res = found - cursor;
+			if (goAfter) res += strlen(delimiter);
 		}
-		else {
-			const char* end = strstr(cursor, delimiter);
-			if (!end) end = this->srcText + this->srcLength;
-			res = end - cursor;
-			if (goAfter) {
-				res += strlen(delimiter);
-			}
-			this->currpos += res;
-		}
+		this->currpos += res;
 		return res + offset;
 	}
 
@@ -551,7 +644,7 @@ namespace QuickXml {
 			res += this->readChars(2);
 		}
 		while (continueloop) {
-			res += this->readUntilFirstOf("[>\"'", 0, false);
+			res += this->readUntilFirstOf(declarationChars);
 			cursor = this->srcText + this->currpos;
 			if (cursor[0] == '\"') {
 				res += this->readUntil("\"", 1, true);
@@ -568,7 +661,7 @@ namespace QuickXml {
 
 	std::string XmlParser::getTokenName() {
 		if (!this->preserveSpace.empty() && this->preserveSpace.top()) {
-			switch (this->currtoken.type) {
+			switch (this->currtoken->type) {
 				case XmlTokenType::TagOpening: return "_TAG_OPENING_";
 				case XmlTokenType::TagClosing: return "_TAG_CLOSING_";
 				case XmlTokenType::TagOpeningEnd: return "_TAG_OPENING_END_";
@@ -592,7 +685,7 @@ namespace QuickXml {
 			}
 		}
 		else {
-			switch (this->currtoken.type) {
+			switch (this->currtoken->type) {
 				case XmlTokenType::TagOpening: return "TAG_OPENING";
 				case XmlTokenType::TagClosing: return "TAG_CLOSING";
 				case XmlTokenType::TagOpeningEnd: return "TAG_OPENING_END";

@@ -408,6 +408,9 @@ extern "C" __declspec(dllexport) void beNotified(SCNotification *notifyCode) {
       break;
     }
     case SCN_MODIFIED: {
+      if (notifyCode->modificationType & (SC_MOD_INSERTTEXT | SC_MOD_DELETETEXT)) {
+        invalidateStatusbarXPath();
+      }
       if ((notifyCode->modificationType == SC_MOD_INSERTTEXT || notifyCode->modificationType == SC_MOD_DELETETEXT) && hasCurrentDocAnnotations()) {
         dbgln(Report::str_format("NPP Event: SCN_MODIFIED [%d]", notifyCode->modificationType).c_str());
         clearErrors();
@@ -416,7 +419,7 @@ extern "C" __declspec(dllexport) void beNotified(SCNotification *notifyCode) {
     }
     case SCN_UPDATEUI: {
         dbgln("NPP Event: SCN_UPDATEUI");
-        if (xmltoolsoptions.xpathOnStatusbar) {
+        if (xmltoolsoptions.xpathOnStatusbar && xpathStatusbarNeedsUpdate(notifyCode)) {
           LangType docType = setAutoXMLType();
           if (docType == LangType::L_XML) {
             printCurrentXPathInStatusbar();
@@ -434,7 +437,12 @@ extern "C" __declspec(dllexport) void beNotified(SCNotification *notifyCode) {
     }
     case NPPN_BUFFERACTIVATED: {
       dbgln("NPP Event: NPPN_BUFFERACTIVATED");
+      invalidateStatusbarXPath();
       setAutoXMLType();
+      break;
+    }
+    case NPPN_LANGCHANGED: {
+      invalidateStatusbarXPath(); // Notepad++ has just overwritten the statusbar
       break;
     }
     case NPPN_FILEBEFORECLOSE: {

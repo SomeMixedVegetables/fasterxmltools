@@ -28,7 +28,7 @@ void sciDocPrettyPrintQuickXml(ScintillaDoc& doc) {
     auto docclock_start = clock();
 
     QuickXml::XmlFormater formater(inText.text, inText.length, params);
-    std::stringstream* outText = formater.prettyPrint();
+    QuickXml::XmlOutput* outText = formater.prettyPrint();
 
     auto docclock_end = clock();
 
@@ -39,8 +39,8 @@ void sciDocPrettyPrintQuickXml(ScintillaDoc& doc) {
     }
 
     inText.FreeMemory();
-    doc.SetWorkText(outText->str().c_str());
-    outText->str(std::string());
+    doc.SetWorkText(outText->data(), outText->length());
+    outText->reset();
     doc.SetScrollWidth(80);
 }
 
@@ -137,7 +137,7 @@ void sciDocPrettyPrintQuickXmlAttr(ScintillaDoc& doc) {
     auto docclock_start = clock();
 
     QuickXml::XmlFormater formater(inText.text, inText.length, params);
-    std::stringstream* outText = formater.prettyPrint();
+    QuickXml::XmlOutput* outText = formater.prettyPrint();
 
     auto docclock_end = clock();
 
@@ -148,8 +148,8 @@ void sciDocPrettyPrintQuickXmlAttr(ScintillaDoc& doc) {
     }
 
     inText.FreeMemory();
-    doc.SetWorkText(outText->str().c_str());
-    outText->str(std::string());
+    doc.SetWorkText(outText->data(), outText->length());
+    outText->reset();
     doc.SetScrollWidth(80);
 }
 
@@ -241,7 +241,7 @@ void sciDocPrettyPrintQuickXml_IndentOnly(ScintillaDoc& doc) {
     auto docclock_start = clock();
 
     QuickXml::XmlFormater formater(inText.text, inText.length, params);
-    std::stringstream* outText = formater.prettyPrint();
+    QuickXml::XmlOutput* outText = formater.prettyPrint();
 
     auto docclock_end = clock();
 
@@ -252,8 +252,8 @@ void sciDocPrettyPrintQuickXml_IndentOnly(ScintillaDoc& doc) {
     }
 
     inText.FreeMemory();
-    doc.SetWorkText(outText->str().c_str());
-    outText->str(std::string());
+    doc.SetWorkText(outText->data(), outText->length());
+    outText->reset();
     doc.SetScrollWidth(80);
 }
 
@@ -344,7 +344,7 @@ void sciDocLinearizeQuickXml(ScintillaDoc& doc) {
     auto docclock_start = clock();
 
     QuickXml::XmlFormater formater(inText.text, inText.length, params);
-    std::stringstream* outText = formater.linearize();
+    QuickXml::XmlOutput* outText = formater.linearize();
 
     auto docclock_end = clock();
 
@@ -355,8 +355,8 @@ void sciDocLinearizeQuickXml(ScintillaDoc& doc) {
     }
 
     inText.FreeMemory();
-    doc.SetWorkText(outText->str().c_str());
-    outText->str(std::string());
+    doc.SetWorkText(outText->data(), outText->length());
+    outText->reset();
     doc.SetScrollWidth(80);
 }
 

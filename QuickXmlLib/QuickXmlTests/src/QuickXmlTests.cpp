@@ -38,7 +38,7 @@ namespace QuickXmlTests {
 
 		void testPrettyPrint(std::string xml, std::string ref, XmlFormaterParamsType params) {
 			XmlFormater formater(xml.c_str(), xml.length(), params);
-			std::stringstream* out = formater.prettyPrint();
+			XmlOutput* out = formater.prettyPrint();
 			std::string tmp = out->str();
 
 			Assert::IsTrue(0 == ref.compare(tmp));
@@ -55,7 +55,7 @@ namespace QuickXmlTests {
 			params.indentAttributes = true;
 
 			XmlFormater formater(xml.c_str(), xml.length(), params);
-			std::stringstream* out = formater.prettyPrint();
+			XmlOutput* out = formater.prettyPrint();
 			std::string tmp = out->str();
 
 			Assert::IsTrue(0 == ref.compare(tmp));
@@ -72,7 +72,7 @@ namespace QuickXmlTests {
 			params.indentOnly = true;
 
 			XmlFormater formater(xml.c_str(), xml.length(), params);
-			std::stringstream* out = formater.prettyPrint();
+			XmlOutput* out = formater.prettyPrint();
 			std::string tmp = out->str();
 
 			Assert::IsTrue(0 == ref.compare(tmp));
@@ -87,7 +87,7 @@ namespace QuickXmlTests {
 
 		void testLinearize(std::string xml, std::string ref, XmlFormaterParamsType params) {
 			XmlFormater formater(xml.c_str(), xml.length(), params);
-			std::stringstream* out = formater.linearize();
+			XmlOutput* out = formater.linearize();
 			std::string tmp = out->str();
 
 			Assert::IsTrue(0 == ref.compare(tmp));
@@ -183,7 +183,7 @@ namespace QuickXmlTests {
 			std::string ref = readFile("PrettyPrint\\FullTest.out.xml");
 
 			XmlFormater formater(xml.c_str(), xml.length(), params);
-			std::stringstream* out = formater.prettyPrint();
+			XmlOutput* out = formater.prettyPrint();
 			std::string tmp(out->str());
 			tmp.append(params.eolChars);	// the sample has as added final CRLF
 			//writeFile(tmp, L"D:\\Progs\\C++\\xmltools\\SimpleXmlLib\\SimpleXmlTests\\TestFiles\\PrettyPrint\\FullTest.test.xml");
@@ -334,7 +334,7 @@ namespace QuickXmlTests {
 			std::string ref("/x:a/x:b/d");
 
 			XmlFormater formater(xml.c_str(), xml.length());
-			std::stringstream* out = formater.currentPath(34, XPATH_MODE_WITHNAMESPACE);
+			XmlOutput* out = formater.currentPath(34, XPATH_MODE_WITHNAMESPACE);
 			std::string tmp(out->str());
 
 			Assert::IsTrue(0 == tmp.compare(ref.c_str()));
@@ -351,7 +351,7 @@ namespace QuickXmlTests {
 			std::string ref("/x:a/x:b/d");
 
 			XmlFormater formater(xml.c_str(), xml.length());
-			std::stringstream* out = formater.currentPath(33, XPATH_MODE_WITHNAMESPACE);
+			XmlOutput* out = formater.currentPath(33, XPATH_MODE_WITHNAMESPACE);
 			std::string tmp(out->str());
 
 			Assert::IsTrue(0 == tmp.compare(ref.c_str()));
@@ -368,7 +368,7 @@ namespace QuickXmlTests {
 			std::string ref("/x:a/x:b");
 
 			XmlFormater formater(xml.c_str(), xml.length());
-			std::stringstream* out = formater.currentPath(31, XPATH_MODE_WITHNAMESPACE);
+			XmlOutput* out = formater.currentPath(31, XPATH_MODE_WITHNAMESPACE);
 			std::string tmp(out->str());
 
 			Assert::IsTrue(0 == tmp.compare(ref.c_str()));
@@ -385,7 +385,7 @@ namespace QuickXmlTests {
 			std::string ref("/x:a/x:b/d/@x:x");
 
 			XmlFormater formater(xml.c_str(), xml.length());
-			std::stringstream* out = formater.currentPath(58, XPATH_MODE_WITHNAMESPACE);
+			XmlOutput* out = formater.currentPath(58, XPATH_MODE_WITHNAMESPACE);
 			std::string tmp(out->str());
 
 			Assert::IsTrue(0 == tmp.compare(ref.c_str()));
@@ -402,7 +402,7 @@ namespace QuickXmlTests {
 			std::string ref("/root/div[2]");
 
 			XmlFormater formater(xml.c_str(), xml.length());
-			std::stringstream* out = formater.currentPath(24, XPATH_MODE_WITHNODEINDEX);
+			XmlOutput* out = formater.currentPath(24, XPATH_MODE_WITHNODEINDEX);
 			std::string tmp(out->str());
 
 			Assert::IsTrue(0 == tmp.compare(ref.c_str()));

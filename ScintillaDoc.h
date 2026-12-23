@@ -1,7 +1,12 @@
 #pragma once
 #include "StdAfx.h"
 
+#include <algorithm>
 #include <string>
+
+#ifndef SCI_ALLOCATELINES
+#define SCI_ALLOCATELINES 2089
+#endif
 
 struct ScintillaDoc {
 	HWND hCurrentEditView;
@@ -12,16 +17,17 @@ struct ScintillaDoc {
 		char* text;
 		intptr_t length;
 		intptr_t selstart;
+		bool owned = true;	// false when text is a direct pointer to the editor's own buffer
 
 		operator bool() {
 			return text != NULL;
 		}
 
 		void FreeMemory() {
-			if (text) {
+			if (text && owned) {
 				delete[] text;
-				text = NULL;
 			}
+			text = NULL;
 		}
 	};
 
@@ -110,6 +116,10 @@ struct ScintillaDoc {
 		return text;
 	}
 
+	char* GetTextPointer() {
+		return reinterpret_cast<char*>(::SendMessage(hCurrentEditView, SCI_GETCHARACTERPOINTER, 0, 0));
+	}
+
 	sciWorkText GetSelectedText() {
 		auto selstart = SelectionStart();
 		auto selend = SelectionEnd();
@@ -147,6 +157,11 @@ struct ScintillaDoc {
 		return ::SendMessage(hCurrentEditView, SCI_GETTEXTRANGE, 0, reinterpret_cast<LPARAM>(&range));
 	}
 
+	/*
+	* Get the text to work on: the selection if any, otherwise the whole document.
+	* The whole document is not copied: the returned pointer is read only, and it is valid
+	* until the document is modified.
+	*/
 	sciWorkText GetWorkText() {
 		auto selstart = this->SelectionStart();
 		auto selend = this->SelectionEnd();
@@ -162,7 +177,8 @@ struct ScintillaDoc {
 		else {
 			ret.length = this->GetTextLength();
 			inSelection = false;
-			ret.text = this->GetText(ret.length);
+			ret.text = this->GetTextPointer();
+			ret.owned = false;
 			ret.selstart = -1;
 		}
 
@@ -176,6 +192,27 @@ struct ScintillaDoc {
 		else {
 			this->SetText(text);
 		}
+	}
+
+	/*
+	* Same as above with a known length. The whole document is replaced as a single undoable
+	* action. The text must be null terminated and must not come from GetTextPointer().
+	*/
+	void SetWorkText(const char* text, size_t length) {
+		if (inSelection) {
+			this->ReplaceSelection(text);
+			return;
+		}
+
+		// Reserving the memory for the text and for the lines is faster than SCI_SETTEXT or
+		// SCI_REPLACETARGET, which make the editor's buffers grow several times
+		size_t lines = std::count(text, text + length, '\n');
+		::SendMessage(hCurrentEditView, SCI_BEGINUNDOACTION, 0, 0);
+		this->ClearAll();
+		::SendMessage(hCurrentEditView, SCI_ALLOCATE, length + 1024, 0);
+		::SendMessage(hCurrentEditView, SCI_ALLOCATELINES, lines + 16, 0);	// ignored by old Scintilla versions
+		::SendMessage(hCurrentEditView, SCI_APPENDTEXT, length, reinterpret_cast<LPARAM>(text));
+		::SendMessage(hCurrentEditView, SCI_ENDUNDOACTION, 0, 0);
 	}
 
 	void SetXOffset(int offset = 0) {

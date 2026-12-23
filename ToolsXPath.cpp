@@ -20,13 +20,11 @@ std::wstring currentXPath(int xpathMode) {
     HWND hCurrentEditView = getCurrentHScintilla(currentEdit);
     size_t currentLength = (size_t) ::SendMessage(hCurrentEditView, SCI_GETLENGTH, 0, 0);
 
-    char* data = new char[currentLength + sizeof(char)];
-    if (!data) return nodepath;  // allocation error, abort check
-    size_t size = (currentLength + sizeof(char)) * sizeof(char);
-    memset(data, '\0', size);
-
     size_t currentPos = size_t(::SendMessage(hCurrentEditView, SCI_GETCURRENTPOS, 0, 0));
-    ::SendMessage(hCurrentEditView, SCI_GETTEXT, currentLength + sizeof(char), reinterpret_cast<LPARAM>(data));
+
+    // read the text directly in the editor's buffer: copying a big document each time the caret moves is very slow
+    const char* data = reinterpret_cast<const char*>(::SendMessage(hCurrentEditView, SCI_GETCHARACTERPOINTER, 0, 0));
+    if (!data) return nodepath;
 
     XmlFormaterParamsType params = XmlFormater::getDefaultParams();
     if ((xpathMode & XPATH_MODE_KEEPIDATTRIBUTE) != 0 && xmltoolsoptions.identityAttributes.length() > 0) {
@@ -40,10 +38,35 @@ std::wstring currentXPath(int xpathMode) {
     }
     formater = new XmlFormater(data, currentLength, params);
     nodepath = Report::utf8ToUcs2(formater->currentPath(currentPos, xpathMode)->str());
-    delete[] data;
     delete formater;
 
     return nodepath;
+}
+
+// The path is found by parsing the document from its beginning to the caret. Beyond this
+// position, it takes too long to be done each time the caret moves.
+constexpr size_t maxStatusbarXPathPosition = 8 * 1024 * 1024;
+
+static bool statusbarXPathOutdated = true;
+
+void invalidateStatusbarXPath() {
+    statusbarXPathOutdated = true;
+}
+
+// SCN_UPDATEUI is also sent when the view scrolls and, up to thousands of times after a big
+// change, while Scintilla styles and wraps the text in background. The path only changes with
+// the caret position or the text.
+bool xpathStatusbarNeedsUpdate(const SCNotification* notifyCode) {
+    static LRESULT lastBuffer = 0, lastPos = -1;
+
+    LRESULT buffer = ::SendMessage(nppData._nppHandle, NPPM_GETCURRENTBUFFERID, 0, 0);
+    LRESULT pos = ::SendMessage((HWND)notifyCode->nmhdr.hwndFrom, SCI_GETCURRENTPOS, 0, 0);
+    if (!statusbarXPathOutdated && buffer == lastBuffer && pos == lastPos) return false;
+
+    statusbarXPathOutdated = false;
+    lastBuffer = buffer;
+    lastPos = pos;
+    return true;
 }
 
 void printCurrentXPathInStatusbar() {
@@ -53,6 +76,11 @@ void printCurrentXPathInStatusbar() {
     ::SendMessage(nppData._nppHandle, NPPM_GETCURRENTSCINTILLA, 0, (LPARAM)&currentEdit);
     HWND hCurrentEditView = getCurrentHScintilla(currentEdit);
     
+    if (size_t(::SendMessage(hCurrentEditView, SCI_GETCURRENTPOS, 0, 0)) > maxStatusbarXPathPosition) {
+        ::SendMessage(nppData._nppHandle, NPPM_SETSTATUSBAR, STATUSBAR_DOC_TYPE, (LPARAM) L"XPath not displayed (large file)");
+        return;
+    }
+
     int xpathmode = XPATH_MODE_WITHNAMESPACE | XPATH_MODE_KEEPIDATTRIBUTE;
     if (xmltoolsoptions.printXPathIndex) xpathmode |= XPATH_MODE_WITHNODEINDEX;
    
