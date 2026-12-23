@@ -1,7 +1,6 @@
 #pragma once
 #include "StdAfx.h"
 
-#include <algorithm>
 #include <string>
 
 #ifndef SCI_ALLOCATELINES
@@ -195,10 +194,10 @@ struct ScintillaDoc {
 	}
 
 	/*
-	* Same as above with a known length. The whole document is replaced as a single undoable
+	* Same as above with a known length and number of line feeds. The whole document is replaced as a single undoable
 	* action. The text must be null terminated and must not come from GetTextPointer().
 	*/
-	void SetWorkText(const char* text, size_t length) {
+	void SetWorkText(const char* text, size_t length, size_t lineFeeds) {
 		if (inSelection) {
 			this->ReplaceSelection(text);
 			return;
@@ -206,13 +205,23 @@ struct ScintillaDoc {
 
 		// Reserving the memory for the text and for the lines is faster than SCI_SETTEXT or
 		// SCI_REPLACETARGET, which make the editor's buffers grow several times
-		size_t lines = std::count(text, text + length, '\n');
 		::SendMessage(hCurrentEditView, SCI_BEGINUNDOACTION, 0, 0);
 		this->ClearAll();
 		::SendMessage(hCurrentEditView, SCI_ALLOCATE, length + 1024, 0);
-		::SendMessage(hCurrentEditView, SCI_ALLOCATELINES, lines + 16, 0);	// ignored by old Scintilla versions
+		::SendMessage(hCurrentEditView, SCI_ALLOCATELINES, lineFeeds + 16, 0);	// ignored by old Scintilla versions
 		::SendMessage(hCurrentEditView, SCI_APPENDTEXT, length, reinterpret_cast<LPARAM>(text));
 		::SendMessage(hCurrentEditView, SCI_ENDUNDOACTION, 0, 0);
+	}
+
+	/*
+	* Release the layout of displayed lines, which is computed again when needed. The layout of
+	* a very long line takes several times the size of the document (6 GB for 1 GB of text on a
+	* single line), so it is better to release it before working on a big document.
+	*/
+	void ReleaseLayoutCache() {
+		LRESULT mode = ::SendMessage(hCurrentEditView, SCI_GETLAYOUTCACHE, 0, 0);
+		::SendMessage(hCurrentEditView, SCI_SETLAYOUTCACHE, SC_CACHE_NONE, 0);
+		::SendMessage(hCurrentEditView, SCI_SETLAYOUTCACHE, mode, 0);
 	}
 
 	void SetXOffset(int offset = 0) {

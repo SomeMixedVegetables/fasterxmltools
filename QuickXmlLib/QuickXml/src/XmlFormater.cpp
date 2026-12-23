@@ -1,9 +1,17 @@
 #include <algorithm>
 #include <atomic>
+#include <condition_variable>
 #include <cstring>
 #include <future>
+#include <mutex>
 #include <thread>
 #include "XmlFormater.h"
+
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
+#include <emmintrin.h>
+#include <intrin.h>
+#define QUICKXML_SSE2
+#endif
 
 namespace QuickXml {
 	/*
@@ -104,22 +112,285 @@ namespace QuickXml {
 	}
 
 	/*
-	* Run task(0) .. task(count - 1) on several threads. Exceptions are forwarded to caller.
+	* Same as memchr. Texts are often very short, and in this case it is worth avoiding the call.
 	*/
-	template <typename Task>
-	static void runParallel(size_t numThreads, size_t count, Task task) {
-		std::atomic<size_t> next{ 0 };
-		auto worker = [&]() {
-			for (size_t i = next++; i < count; i = next++) task(i);
+	static inline const char* findChar(const char* cursor, const char* end, char character) {
+#ifdef QUICKXML_SSE2
+		const __m128i searched = _mm_set1_epi8(character);
+		for (int i = 0; i < 4 && end - cursor >= 16; ++i, cursor += 16) {
+			int mask = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_loadu_si128((const __m128i*)cursor), searched));
+			if (mask != 0) {
+				unsigned long index;
+				_BitScanForward(&index, mask);
+				return cursor + index;
+			}
+		}
+#endif
+		return (const char*)memchr(cursor, character, end - cursor);
+	}
+
+	static inline bool isBlankOrLineBreak(char ch) {
+		return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n';
+	}
+
+	// Chars which end a tag name or an attribute name, or which are suspicious in it
+	struct NameEndChars {
+		bool contains[256] = { false };
+		NameEndChars() {
+			for (const char* c = " \t\r\n/>=<\"'"; *c; ++c) contains[(unsigned char)*c] = true;
+			contains[0] = true;
+		}
+	};
+	static const NameEndChars nameEndChars;
+
+	template <bool Write>
+	bool XmlFormater::prettyPrintSimpleText(size_t start, XmlTokenType previousTokenType, const std::vector<size_t>* boundaries,
+		size_t& boundary, ptrdiff_t& levelChange, ptrdiff_t& lowestLevel) {
+		const int inlineTypes = XmlTokenType::Text | XmlTokenType::CDATA | XmlTokenType::Undefined;
+		const char* cursor = this->srcText + start;
+		const char* const end = this->srcText + this->srcLength;
+		int last = previousTokenType;
+		ptrdiff_t level = 0, lowest = 0;
+		size_t nextBoundary = 0;
+		if (boundaries != NULL) {
+			nextBoundary = std::upper_bound(boundaries->begin(), boundaries->end(), start) - boundaries->begin();
+		}
+
+		// read a closing tag; cursor is on its first char
+		auto skipClosingTag = [&]() {
+			cursor += 2;
+			while (cursor < end && !nameEndChars.contains[(unsigned char)*cursor]) ++cursor;
+			if (cursor >= end || *cursor != '>') return false;
+			++cursor;
+			return true;
 		};
 
+		// indicates if the end of closing tag is a boundary
+		auto isBoundary = [&]() {
+			if (Write || boundaries == NULL) return false;
+			size_t position = cursor - this->srcText;
+			while (nextBoundary < boundaries->size() && (*boundaries)[nextBoundary] < position) ++nextBoundary;
+			return nextBoundary < boundaries->size() && (*boundaries)[nextBoundary] == position;
+		};
+
+		while (cursor < end) {
+			const char* tokenStart = cursor;
+
+			if (*cursor != '<') {
+				cursor = findChar(cursor, end, '<');
+				if (cursor == NULL) cursor = end;
+				if (Write) {
+					const char* c = tokenStart;
+					while (c < cursor && isBlankOrLineBreak(*c)) ++c;
+					if (c == cursor) {
+						// whitespaces only: check if they could be ignored
+						if (end - cursor >= 2) {
+							char next = cursor[1];
+							if (next == '/') {
+								if (last != XmlTokenType::TagOpeningEnd) continue;
+							}
+							else if (next == '!') {
+								if (end - cursor < 4 || cursor[2] != '[') continue;	// comment (or declaration: gives up later)
+							}
+							else if (next != '?') continue;
+						}
+						else if (cursor < end) return false;
+					}
+					last = XmlTokenType::Text;
+					this->out.writeSource(tokenStart, cursor - tokenStart);
+				}
+				continue;
+			}
+
+			if (end - cursor < 3) return false;
+
+			if (cursor[1] == '/') {
+				if (!skipClosingTag()) return false;
+				if (--level < lowest) lowest = level;
+				if (Write) {
+					this->updateIndentLevel(-1);
+					if (!(last & (inlineTypes | XmlTokenType::TagOpeningEnd))) {
+						this->writeEOL();
+						this->writeIndentation();
+					}
+					this->out.writeSource(tokenStart, cursor - tokenStart);
+				}
+				last = XmlTokenType::TagClosingEnd;
+				if (isBoundary()) break;
+			}
+			else if (cursor[1] == '!' || cursor[1] == '?') {
+				const char* delimiter;
+				size_t delimiterLength = 3;
+				int type;
+				if (cursor[1] == '?') {
+					delimiter = "?>";
+					delimiterLength = 2;
+					type = XmlTokenType::Instruction;
+				}
+				else if (end - cursor >= 7 && !memcmp(cursor, "<!--", 4)) {
+					delimiter = "-->";
+					type = XmlTokenType::Comment;
+				}
+				else if (end - cursor >= 12 && !memcmp(cursor, "<![CDATA[", 9)) {
+					delimiter = "]]>";
+					type = XmlTokenType::CDATA;
+				}
+				else return false;
+
+				// like the parser, search from the beginning of the token
+				do {
+					cursor = findChar(cursor, end, delimiter[0]);
+					if (cursor == NULL || (size_t)(end - cursor) < delimiterLength) return false;
+					++cursor;
+				} while (memcmp(cursor, delimiter + 1, delimiterLength - 1));
+				cursor += delimiterLength - 1;
+
+				if (Write) {
+					if (type == XmlTokenType::Comment && !(last & inlineTypes)) {
+						this->writeEOL();
+						this->writeIndentation();
+					}
+					this->out.writeSource(tokenStart, cursor - tokenStart);
+				}
+				last = type;
+			}
+			else {
+				// opening tag
+				++cursor;
+				while (cursor < end && !nameEndChars.contains[(unsigned char)*cursor]) ++cursor;
+				const size_t nameLength = cursor - tokenStart;
+				if (nameLength < 2 || tokenStart[1] == '%') return false;
+
+				if (Write && !(last & inlineTypes)) {
+					this->writeEOL();
+					this->writeIndentation();
+				}
+
+				const char* pending = tokenStart;	// what is not written yet
+				for (size_t numAttr = 0; ; ++numAttr) {
+					const char* blanks = cursor;
+					while (cursor < end && isBlankOrLineBreak(*cursor)) ++cursor;
+					if (cursor >= end) return false;
+
+					const bool isTagEnd = (*cursor == '>' || *cursor == '/');
+					if (Write && (isTagEnd ? cursor != blanks : (cursor - blanks != 1 || *blanks != ' ' || (this->params.indentAttributes && numAttr > 0)))) {
+						// these whitespaces have to be changed
+						this->out.writeSource(pending, blanks - pending);
+						pending = cursor;
+						if (!isTagEnd) {
+							if (this->params.indentAttributes && numAttr > 0) {
+								this->writeEOL();
+								this->writeIndentation();
+								this->out.fill(nameLength, ' ');
+							}
+							this->out << ' ';
+						}
+					}
+					if (isTagEnd) break;
+
+					// attribute name, equal, quoted value
+					const char* attrName = cursor;
+					while (cursor < end && !nameEndChars.contains[(unsigned char)*cursor]) ++cursor;
+					if (cursor == attrName || end - cursor < 3 || cursor[0] != '=' || (cursor[1] != '"' && cursor[1] != '\'')) return false;
+					cursor = findChar(cursor + 2, end, cursor[1]);
+					if (cursor == NULL) return false;
+					++cursor;
+				}
+
+				if (*cursor == '/') {
+					if (end - cursor < 2 || cursor[1] != '>') return false;
+					cursor += 2;
+					if (Write) this->out.writeSource(pending, cursor - pending);
+					last = XmlTokenType::TagSelfClosingEnd;
+				}
+				else if (this->params.autoCloseTags && end - cursor > 2 && cursor[1] == '<' && cursor[2] == '/') {
+					if (Write) {
+						this->out.writeSource(pending, cursor - pending);
+						this->out.write("/>", 2);
+					}
+					++cursor;
+					if (!skipClosingTag()) return false;
+					last = XmlTokenType::TagSelfClosingEnd;
+					if (isBoundary()) break;
+				}
+				else {
+					++cursor;
+					++level;
+					if (Write) {
+						this->out.writeSource(pending, cursor - pending);
+						this->updateIndentLevel(1);
+					}
+					last = XmlTokenType::TagOpeningEnd;
+				}
+			}
+		}
+
+		if (boundaries != NULL) {
+			boundary = (cursor < end ? nextBoundary : boundaries->size());
+			levelChange = level;
+			lowestLevel = lowest;
+		}
+		return true;
+	}
+
+	void XmlFormater::prettyPrintAnyText(size_t startLevel, XmlTokenType previousTokenType) {
+		if (!this->params.indentOnly && !this->params.applySpacePreserve) {
+			size_t boundary;
+			ptrdiff_t levelChange, lowestLevel;
+			this->levelCounter = startLevel;
+			this->updateIndentLevel(0);
+			if (this->prettyPrintSimpleText<true>(0, previousTokenType, NULL, boundary, levelChange, lowestLevel)) return;
+			this->out.start(this->srcLength + this->srcLength / 4 + 16);	// restart from the beginning
+		}
+		this->prettyPrintText(startLevel, previousTokenType);
+	}
+
+	/*
+	* Run given function on several threads, and wait for all of them. Exceptions are forwarded to caller.
+	*/
+	template <typename Worker>
+	static void runParallel(size_t numThreads, Worker worker) {
 		std::vector<std::future<void>> workers;	// their destructors wait for the end of threads
-		for (size_t i = 1; i < numThreads && i < count; ++i) {
+		for (size_t i = 1; i < numThreads; ++i) {
 			workers.push_back(std::async(std::launch::async, worker));
 		}
 		worker();
 		for (std::future<void>& w : workers) w.get();
 	}
+
+	/*
+	* Lets the parts of a text, which are formated in any order, be written one after the other.
+	*/
+	class PartsPositions {
+		std::mutex mutex;
+		std::condition_variable changed;
+		size_t nextPart = 0;
+		size_t position = 0;
+		bool cancelled = false;
+	public:
+		// wait for the length of all previous parts, and get the position of the given one
+		size_t place(size_t part, size_t length) {
+			std::unique_lock<std::mutex> lock(this->mutex);
+			this->changed.wait(lock, [&]() { return this->nextPart == part || this->cancelled; });
+			size_t res = this->position;
+			this->position += length;
+			++this->nextPart;
+			lock.unlock();
+			this->changed.notify_all();
+			return res;
+		}
+
+		// don't let the other threads wait for a part which will never come
+		void cancel() {
+			{
+				std::lock_guard<std::mutex> lock(this->mutex);
+				this->cancelled = true;
+			}
+			this->changed.notify_all();
+		}
+
+		size_t totalLength() const { return this->position; }
+	};
 
 	void XmlFormater::format(void (XmlFormater::* formatText)(size_t, XmlTokenType)) {
 		this->reset();
@@ -136,7 +407,8 @@ namespace QuickXml {
 		}
 
 		// 1. Choose places where the text could be split: after what looks like a closing tag
-		const size_t numParts = numThreads * 4;	// small parts, in order to balance the work
+		// Small parts are better for the processor cache, and they balance the work between threads
+		const size_t numParts = (std::max)(numThreads * 4, this->srcLength / (1024 * 1024));
 		const char* end = this->srcText + this->srcLength;
 		std::vector<size_t> starts(1, 0);
 		for (size_t i = 1; i < numParts; ++i) {
@@ -158,10 +430,17 @@ namespace QuickXml {
 			ptrdiff_t lowestLevel = 0;
 		};
 		std::vector<Part> scans(starts.size());
-		runParallel(numThreads, starts.size(), [&](size_t i) {
-			XmlParser scanner(this->srcText, this->srcLength);
-			scanner.readChars(starts[i]);
-			scans[i].next = scanner.scanUntilBoundary(starts, this->params.autoCloseTags, scans[i].levelChange, scans[i].lowestLevel);
+		std::atomic<size_t> nextScan{ 0 };
+		runParallel(numThreads, [&]() {
+			for (size_t i = nextScan++; i < starts.size(); i = nextScan++) {
+				Part part;
+				if (!this->prettyPrintSimpleText<false>(starts[i], XmlTokenType::TagClosingEnd, &starts, part.next, part.levelChange, part.lowestLevel)) {
+					XmlParser scanner(this->srcText, this->srcLength);
+					scanner.readChars(starts[i]);
+					part.next = scanner.scanUntilBoundary(starts, this->params.autoCloseTags, part.levelChange, part.lowestLevel);
+				}
+				scans[i] = part;
+			}
 		});
 
 		std::vector<size_t> parts, levels;
@@ -173,30 +452,53 @@ namespace QuickXml {
 			level = (size_t)(std::max)((ptrdiff_t)level + scans[i].levelChange, scans[i].levelChange - scans[i].lowestLevel);
 		}
 
-		// 3. Format the parts
-		std::vector<std::string> outputs(parts.size());
-		runParallel(numThreads, parts.size(), [&](size_t i) {
-			size_t from = starts[parts[i]];
-			size_t to = (i + 1 < parts.size() ? starts[parts[i + 1]] : this->srcLength);
-			XmlFormater formater(this->srcText + from, to - from, this->params);
-			formater.out.start((to - from) + (to - from) / 4 + 16);
-			(formater.*formatText)(levels[i], i == 0 ? XmlTokenType::Undefined : XmlTokenType::TagClosingEnd);
-			formater.out.finish();
-			outputs[i] = formater.out.takeText();
-		});
+		// 3. Format the parts. Each thread uses its own small buffer, then copies the result to its
+		// final place. The total length is not known: when the estimation is too low (which is
+		// unusual), all is done again with the right one.
+		size_t capacity = this->srcLength + this->srcLength / 2;
+		for (;;) {
+			char* text = this->out.allocateText(capacity);
+			PartsPositions positions;
+			std::atomic<size_t> nextPart{ 0 };
+			std::atomic<size_t> lineFeeds{ 0 };
 
-		// 4. Join them
-		std::vector<size_t> positions;
-		size_t length = 0;
-		for (const std::string& output : outputs) {
-			positions.push_back(length);
-			length += output.length();
+			runParallel(numThreads, [&]() {
+				try {
+					XmlFormater formater("", 0, this->params);
+					for (size_t i = nextPart++; i < parts.size(); i = nextPart++) {
+						size_t from = starts[parts[i]];
+						size_t to = (i + 1 < parts.size() ? starts[parts[i + 1]] : this->srcLength);
+						formater.setText(this->srcText + from, to - from);
+						(formater.*formatText)(levels[i], i == 0 ? XmlTokenType::Undefined : XmlTokenType::TagClosingEnd);
+
+						size_t length;
+						const char* result = formater.out.written(length);
+						size_t position = positions.place(i, length);
+						lineFeeds += std::count(result, result + length, '\n');
+						if (position + length <= capacity) memcpy(text + position, result, length);
+					}
+				}
+				catch (...) {
+					positions.cancel();
+					throw;
+				}
+			});
+
+			if (positions.totalLength() <= capacity) {
+				this->out.setTextLength(positions.totalLength(), lineFeeds);
+				break;
+			}
+			capacity = positions.totalLength();
 		}
-		char* text = this->out.allocateText(length);
-		runParallel(numThreads, outputs.size(), [&](size_t i) {
-			memcpy(text + positions[i], outputs[i].data(), outputs[i].length());
-			std::string().swap(outputs[i]);
-		});
+	}
+
+	void XmlFormater::setText(const char* data, size_t length) {
+		delete this->parser;
+		this->parser = NULL;
+		this->parser = new XmlParser(data, length);
+		this->srcText = data;
+		this->srcLength = length;
+		this->out.start(length + length / 4 + 16);
 	}
 
 	XmlOutput* XmlFormater::linearize() {
@@ -210,7 +512,7 @@ namespace QuickXml {
 			this->params.indentAttributes = true;
 		}
 
-		this->format(&XmlFormater::prettyPrintText);
+		this->format(&XmlFormater::prettyPrintAnyText);
 		return &(this->out);
 	}
 

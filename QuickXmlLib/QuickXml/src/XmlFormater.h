@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstring>
 #include <sstream>
 #include <vector>
@@ -57,6 +58,7 @@ namespace QuickXml {
 		// the finished text, when it was not written by this object (see allocateText)
 		std::unique_ptr<char[]> text;
 		size_t textLength = 0;
+		size_t textLineFeeds = 0;
 
 		void grow(size_t size) {
 			size_t used = (this->cursor == NULL ? 0 : this->cursor - this->buffer.data());
@@ -122,12 +124,23 @@ namespace QuickXml {
 			this->cursor += num;
 		}
 
-		// prepare the buffer for a text of about given size
+		// prepare the buffer for a text of about given size; the previous buffer is used again if possible
 		void start(size_t size) {
-			this->reset();
-			this->buffer.resize(size);
+			this->text.reset();
+			this->runStart = this->runEnd = NULL;
+			if (this->buffer.size() < size) {
+				std::string().swap(this->buffer);
+				this->buffer.resize(size);
+			}
 			this->cursor = &this->buffer[0];
-			this->limit = this->cursor + size;
+			this->limit = this->cursor + this->buffer.size();
+		}
+
+		// access to the text written since start(), without ending the writing
+		const char* written(size_t& size) {
+			this->flushRun();
+			size = this->cursor - this->buffer.data();
+			return this->buffer.data();
 		}
 
 		// release the memory
@@ -146,10 +159,8 @@ namespace QuickXml {
 			this->cursor = this->limit = NULL;
 		}
 
-		// take the finished text, when it has been written by this object
-		std::string takeText() { return std::move(this->buffer); }
-
-		// define the finished text without using write functions: the caller fills the returned buffer
+		// define the finished text without using write functions: the caller fills the returned buffer,
+		// then gives the real length to setTextLength()
 		char* allocateText(size_t length) {
 			this->reset();
 			this->text.reset(new char[length + 1]);	// not initialized, on purpose
@@ -158,9 +169,20 @@ namespace QuickXml {
 			return this->text.get();
 		}
 
+		void setTextLength(size_t length, size_t lineFeeds) {
+			this->text[length] = '\0';
+			this->textLength = length;
+			this->textLineFeeds = lineFeeds;
+		}
+
 		// access to finished text (null terminated), without copy; it remains valid until next formating
 		const char* data() const { return this->text ? this->text.get() : this->buffer.c_str(); }
 		size_t length() const { return this->text ? this->textLength : this->buffer.length(); }
+
+		// get the number of line feeds in finished text
+		size_t countLineFeeds() const {
+			return this->text ? this->textLineFeeds : std::count(this->buffer.begin(), this->buffer.end(), '\n');
+		}
 
 		// get a copy of the finished text; prefer data() for big documents
 		std::string str() const { return std::string(this->data(), this->length()); }
@@ -214,6 +236,27 @@ namespace QuickXml {
 		* @param formatText The function to apply (linearizeText or prettyPrintText)
 		*/
 		void format(void (XmlFormater::* formatText)(size_t, XmlTokenType));
+
+		/*
+		* A fast version of prettyPrintText, limited to common and well-formed xml. It gives up as soon
+		* as it meets something else (declarations, malformed tags, attributes without value, ...)
+		* @tparam Write true: format the text; false: only compute the level changes
+		* @param start The position where to start
+		* @param previousTokenType The type of the token preceding the text (Undefined for a whole document)
+		* @param boundaries When not NULL, stop on the first of these positions which follows a closing tag
+		* @param boundary The index of reached boundary, or boundaries->size() at the end of text
+		* @param levelChange, lowestLevel See XmlParser::scanUntilBoundary
+		* @return false if it gave up; in this case, nothing written nor computed is usable
+		*/
+		template <bool Write>
+		bool prettyPrintSimpleText(size_t start, XmlTokenType previousTokenType, const std::vector<size_t>* boundaries,
+			size_t& boundary, ptrdiff_t& levelChange, ptrdiff_t& lowestLevel);
+
+		// prettyPrintText, preceded by an attempt with the fast version
+		void prettyPrintAnyText(size_t startLevel, XmlTokenType previousTokenType);
+
+		// change the text to format, but keep the parameters and the output buffer
+		void setText(const char* data, size_t length);
 	public:
 		/*
 		* Constructor

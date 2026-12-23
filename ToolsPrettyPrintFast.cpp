@@ -1,4 +1,5 @@
 #include "StdAfx.h"
+#include <future>
 #include <sstream>
 #include "XMLTools.h"
 #include "PluginInterface.h"
@@ -8,6 +9,14 @@
 #include "XmlFormater.h"
 #include "SimpleXml.h"
 #include "StringXml.h"
+
+// Releasing the layout cache of a big document takes time and must be done by the current thread,
+// which owns the editor. So the text is formated by other threads in the meantime.
+static QuickXml::XmlOutput* formatQuickXml(ScintillaDoc& doc, QuickXml::XmlFormater& formater, QuickXml::XmlOutput* (QuickXml::XmlFormater::* format)()) {
+    auto result = std::async(std::launch::async, format, &formater);
+    doc.ReleaseLayoutCache();
+    return result.get();
+}
 
 void sciDocPrettyPrintQuickXml(ScintillaDoc& doc) {
     ScintillaDoc::sciWorkText inText = doc.GetWorkText();
@@ -28,7 +37,7 @@ void sciDocPrettyPrintQuickXml(ScintillaDoc& doc) {
     auto docclock_start = clock();
 
     QuickXml::XmlFormater formater(inText.text, inText.length, params);
-    QuickXml::XmlOutput* outText = formater.prettyPrint();
+    QuickXml::XmlOutput* outText = formatQuickXml(doc, formater, &QuickXml::XmlFormater::prettyPrint);
 
     auto docclock_end = clock();
 
@@ -39,7 +48,7 @@ void sciDocPrettyPrintQuickXml(ScintillaDoc& doc) {
     }
 
     inText.FreeMemory();
-    doc.SetWorkText(outText->data(), outText->length());
+    doc.SetWorkText(outText->data(), outText->length(), outText->countLineFeeds());
     outText->reset();
     doc.SetScrollWidth(80);
 }
@@ -137,7 +146,7 @@ void sciDocPrettyPrintQuickXmlAttr(ScintillaDoc& doc) {
     auto docclock_start = clock();
 
     QuickXml::XmlFormater formater(inText.text, inText.length, params);
-    QuickXml::XmlOutput* outText = formater.prettyPrint();
+    QuickXml::XmlOutput* outText = formatQuickXml(doc, formater, &QuickXml::XmlFormater::prettyPrint);
 
     auto docclock_end = clock();
 
@@ -148,7 +157,7 @@ void sciDocPrettyPrintQuickXmlAttr(ScintillaDoc& doc) {
     }
 
     inText.FreeMemory();
-    doc.SetWorkText(outText->data(), outText->length());
+    doc.SetWorkText(outText->data(), outText->length(), outText->countLineFeeds());
     outText->reset();
     doc.SetScrollWidth(80);
 }
@@ -241,7 +250,7 @@ void sciDocPrettyPrintQuickXml_IndentOnly(ScintillaDoc& doc) {
     auto docclock_start = clock();
 
     QuickXml::XmlFormater formater(inText.text, inText.length, params);
-    QuickXml::XmlOutput* outText = formater.prettyPrint();
+    QuickXml::XmlOutput* outText = formatQuickXml(doc, formater, &QuickXml::XmlFormater::prettyPrint);
 
     auto docclock_end = clock();
 
@@ -252,7 +261,7 @@ void sciDocPrettyPrintQuickXml_IndentOnly(ScintillaDoc& doc) {
     }
 
     inText.FreeMemory();
-    doc.SetWorkText(outText->data(), outText->length());
+    doc.SetWorkText(outText->data(), outText->length(), outText->countLineFeeds());
     outText->reset();
     doc.SetScrollWidth(80);
 }
@@ -344,7 +353,7 @@ void sciDocLinearizeQuickXml(ScintillaDoc& doc) {
     auto docclock_start = clock();
 
     QuickXml::XmlFormater formater(inText.text, inText.length, params);
-    QuickXml::XmlOutput* outText = formater.linearize();
+    QuickXml::XmlOutput* outText = formatQuickXml(doc, formater, &QuickXml::XmlFormater::linearize);
 
     auto docclock_end = clock();
 
@@ -355,7 +364,7 @@ void sciDocLinearizeQuickXml(ScintillaDoc& doc) {
     }
 
     inText.FreeMemory();
-    doc.SetWorkText(outText->data(), outText->length());
+    doc.SetWorkText(outText->data(), outText->length(), outText->countLineFeeds());
     outText->reset();
     doc.SetScrollWidth(80);
 }
