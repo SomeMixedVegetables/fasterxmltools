@@ -11,13 +11,15 @@ This plugin is a small set of useful tools for editing XML with Notepad++. The p
 - Comment / Uncomment
 - XPath expression evaluation
 
-Author: Nicolas Crittin
+This is a fork of [XML Tools](https://github.com/morbac/xmltools) by Nicolas Crittin, focused on formatting big files (100 MB to 2 GB) quickly. The speedups apply to the QuickXml formatting engine, which is the default one.
 
-Homepage: [https://github.com/morbac/xmltools](https://github.com/morbac/xmltools)
+Original author: Nicolas Crittin
+
+Homepage: [https://github.com/SomeMixedVegetables/fasterxmltools](https://github.com/SomeMixedVegetables/fasterxmltools)
 
 Plugin Usage
 ------------
-- You can download the latest release from [https://github.com/morbac/xmltools/releases](https://github.com/morbac/xmltools/releases) based on your Operating System Type (32Bit or 64Bit)
+- You can download the latest release from [https://github.com/SomeMixedVegetables/fasterxmltools/releases](https://github.com/SomeMixedVegetables/fasterxmltools/releases)
 - Create a folder XMLTools within Notepad++\Plugins (Typically C:\Program Files\Notepad++\plugins\) and copy the XMLTools.dll there
 - Restart Notepad ++. Now you should be able to see the XMLTools menu within the Plugins section 
 

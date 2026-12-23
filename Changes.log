@@ -4,6 +4,14 @@
                         ChangeLog
 ================================================================
 
+Release 3.2.0 (faster formatting fork)
+-------------
+- Pretty print and linearize are much faster with QuickXml engine, especially on big files
+- Fix lost end of document when the formatted text exceeds 2 GB (QuickXml engine)
+- Fix editor slowness after formatting, caused by the XPath in statusbar
+- XPath is no more displayed in statusbar when the caret is beyond the first 8 MB of the document
+- Use less memory when formatting big files
+
 Release 3.0.0
 -------------
 Replace libXML with MSXML
